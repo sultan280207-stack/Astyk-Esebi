@@ -41,6 +41,30 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual([r["bits"] for r in result], [128,256,512])
         self.assertTrue(all(r["ms"] > 0 for r in result))
 
+    def test_edit_recomputes_hashes(self):
+        row_id = app.add_record(self.data)
+        original = app.records()[0]["expected"]
+        app.update_record(row_id, dict(self.data, weight=30))
+        row = app.records()[0]
+        self.assertEqual(row["weight"], 30)
+        self.assertTrue(row["ok"])
+        self.assertNotEqual(row["expected"], original)
+
+    def test_delete_removes_record_and_hashes(self):
+        row_id = app.add_record(self.data)
+        other_id = app.add_record(self.data)
+        app.delete_record(row_id)
+        self.assertEqual([r["id"] for r in app.records()], [other_id])
+        with app.connect() as conn:
+            self.assertIsNone(conn.execute("SELECT * FROM integrity WHERE grain_id=?", (row_id,)).fetchone())
+
+    def test_invalid_edit_keeps_record(self):
+        row_id = app.add_record(self.data)
+        with self.assertRaises(ValueError):
+            app.update_record(row_id, dict(self.data, weight=-1))
+        self.assertTrue(app.records()[0]["ok"])
+        self.assertEqual(app.records()[0]["weight"],25.5)
+
     def test_persistence(self):
         app.add_record(self.data)
         app.init()

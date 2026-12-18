@@ -38,7 +38,7 @@ def init():
             );
         """)
 
-def add_record(data):
+def validate_record(data):
     grain, supplier = str(data["grain"]).strip(), str(data["supplier"]).strip()
     weight, humidity = float(data["weight"]), float(data["humidity"])
     received = date.fromisoformat(data["received"]).isoformat()
@@ -46,12 +46,35 @@ def add_record(data):
         raise ValueError("Астық түрі мен жеткізушіні дұрыс енгізіңіз.")
     if not (0 < weight <= 100000 and 0 <= humidity <= 100):
         raise ValueError("Салмақ пен ылғалдылық шектен тыс.")
+    return grain, weight, humidity, supplier, received
+
+def add_record(data):
+    values = validate_record(data)
     with connect() as conn:
-        cursor = conn.execute("INSERT INTO grain(grain,weight,humidity,supplier,received) VALUES (?,?,?,?,?)", (grain, weight, humidity, supplier, received))
+        cursor = conn.execute("INSERT INTO grain(grain,weight,humidity,supplier,received) VALUES (?,?,?,?,?)", values)
         row = conn.execute("SELECT * FROM grain WHERE id=?", (cursor.lastrowid,)).fetchone()
         digest = hashes(row)
         conn.execute("INSERT INTO integrity VALUES (?,?,?,?)", (row["id"], *(digest[n] for n in ALGORITHMS)))
         return row["id"]
+
+def update_record(record_id, data):
+    """Рұқсат етілген түзету: дерек пен хэштер бір транзакцияда жаңартылады."""
+    values = validate_record(data)
+    with connect() as conn:
+        cursor = conn.execute("UPDATE grain SET grain=?,weight=?,humidity=?,supplier=?,received=? WHERE id=?", (*values, record_id))
+        if cursor.rowcount != 1:
+            raise ValueError("Жазба табылмады.")
+        row = conn.execute("SELECT * FROM grain WHERE id=?", (record_id,)).fetchone()
+        digest = hashes(row)
+        conn.execute("INSERT OR REPLACE INTO integrity VALUES (?,?,?,?)", (record_id, *(digest[n] for n in ALGORITHMS)))
+
+def delete_record(record_id):
+    """Таңдалған партия мен оның бақылау хэштерін жою."""
+    with connect() as conn:
+        cursor = conn.execute("DELETE FROM grain WHERE id=?", (record_id,))
+        if cursor.rowcount != 1:
+            raise ValueError("Жазба табылмады.")
+        conn.execute("DELETE FROM integrity WHERE grain_id=?", (record_id,))
 
 def records():
     with connect() as conn:
@@ -139,6 +162,11 @@ class AstykApp:
         self.query.trace_add("write",lambda *_:self.refresh())
         ttk.Button(tools,text="Барлығын тексеру",command=self.refresh).pack(side="right")
         ttk.Button(tools,text="Үлгі дерек қосу",command=self.sample).pack(side="right",padx=6)
+        editbar=ttk.Frame(self.registry);editbar.pack(fill="x",pady=(0,8))
+        self.edit_btn=ttk.Button(editbar,text="Өңдеу",command=self.edit,state="disabled")
+        self.edit_btn.pack(side="left",padx=(0,6))
+        self.delete_btn=ttk.Button(editbar,text="Жою",command=self.delete,state="disabled")
+        self.delete_btn.pack(side="left")
         table=ttk.Frame(self.registry);table.pack(fill="both",expand=True)
         cols=("id","grain","weight","humidity","supplier","received","status")
         self.tree=ttk.Treeview(table,columns=cols,show="headings",selectmode="browse")
@@ -185,14 +213,64 @@ class AstykApp:
             self.tree.insert("","end",iid=str(r["id"]),values=(r["id"],r["grain"],r["weight"],r["humidity"],r["supplier"],r["received"],"Сақталған" if r["ok"] else "Бұзылған"),tags=("ok" if r["ok"] else "bad",))
         if self.selected is not None and self.tree.exists(str(self.selected)):
             self.tree.selection_set(str(self.selected)); self.show_hashes()
+        else:
+            self.selected=None
+            self.show_hashes()
 
     def select(self,_=None):
         if self.tree.selection():
             self.selected=int(self.tree.selection()[0]);self.show_hashes()
+        else:
+            self.selected=None; self.show_hashes()
+
+    def edit(self):
+        r=self.data.get(self.selected)
+        if not r:return
+        chosen=r["id"]
+        dialog=tk.Toplevel(self.root)
+        dialog.title("Партияны өңдеу")
+        dialog.transient(self.root)
+        dialog.resizable(False,False)
+        dialog.grab_set()
+        panel=ttk.Frame(dialog,padding=20);panel.pack(fill="both",expand=True)
+        ttk.Label(panel,text=f"№{chosen} партиясын өңдеу",font=("Arial",14,"bold")).pack(anchor="w",pady=(0,12))
+        variables={}
+        for key,label in (("grain","Астық түрі"),("supplier","Жеткізуші"),("weight","Салмақ (т)"),("humidity","Ылғалдылық (%)"),("received","Қабылдау күні (ЖЖЖЖ-АА-КК)")):
+            ttk.Label(panel,text=label).pack(anchor="w")
+            var=tk.StringVar(value=str(r[key]));variables[key]=var
+            if key=="grain":
+                widget=ttk.Combobox(panel,textvariable=var,values=["Бидай","Арпа","Сұлы","Жүгері","Тары","Қара бидай"],state="readonly",width=32)
+            else:widget=ttk.Entry(panel,textvariable=var,width=35)
+            widget.pack(fill="x",pady=(3,9))
+        ttk.Label(panel,text="Сақтау кезінде үш бақылау хэші қайта есептеледі.",wraplength=310).pack(anchor="w",pady=6)
+        def submit():
+            if not messagebox.askyesno("Растау","Өзгерістерді сақтап, бақылау хэштерін жаңарту керек пе?",parent=dialog):return
+            try:
+                update_record(chosen,{k:v.get() for k,v in variables.items()})
+            except (ValueError,KeyError,TypeError,sqlite3.Error) as error:
+                messagebox.showerror("Қате",str(error),parent=dialog);return
+            dialog.destroy()
+            self.selected=chosen;self.result=None;self.draw();self.refresh()
+        buttons=ttk.Frame(panel);buttons.pack(fill="x",pady=(8,0))
+        ttk.Button(buttons,text="Сақтау",style="Green.TButton",command=submit).pack(side="left")
+        ttk.Button(buttons,text="Бас тарту",command=dialog.destroy).pack(side="right")
+
+    def delete(self):
+        r=self.data.get(self.selected)
+        if not r:return
+        if not messagebox.askyesno("Жоюды растау",f"№{r['id']} • {r['grain']} ({r['weight']} т) партиясын және оның хэштерін біржола жою керек пе?"):
+            return
+        try:delete_record(r["id"])
+        except (ValueError,sqlite3.Error) as error:messagebox.showerror("Қате",str(error));return
+        self.selected=None;self.result=None;self.draw();self.refresh()
 
     def show_hashes(self):
         r=self.data.get(self.selected)
-        if not r: return
+        for button in (self.edit_btn,self.delete_btn):button.configure(state="normal" if r else "disabled")
+        if not r:
+            self.check_title.configure(text="Тізілімнен партияны таңдаңыз.")
+            self.check_text.configure(state="normal");self.check_text.delete("1.0","end");self.check_text.configure(state="disabled")
+            return
         self.check_title.configure(text=f"№{r['id']} • {r['grain']} — "+("Тұтастық сақталған" if r["ok"] else "Тұтастық бұзылған"))
         self.check_text.configure(state="normal");self.check_text.delete("1.0","end")
         for a in ALGORITHMS:
